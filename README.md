@@ -283,6 +283,20 @@ it differs: colder for the wind, warmer for the humidity. A first version used U
 ERA5-HEAT, with the sunlight of the models: it measures the strain of the body, and by day ran 5 to 8 °C above the air
 even under clouds, nothing like a forecast's feels-like.
 
+Each day and month also compares with its **normal**, the 1991–2020 means of the place
+([normals.py](src/dashboard/normals.py)): the standard normal period of the WMO, which Copernicus uses for the anomalies
+of ERA5, rather than the last 30 years, which would shift every year and match no published reference. Open-Meteo has
+no normals and counts each two weeks of a request as a call, daily data as hourly: thirty years of a place cost about
+790 of its 10,000 calls a day. So the month of the day comes from that month of each of the thirty years, a week more
+on either side, about 100 calls, then the cache, as normals never change; with three fields only, temperature,
+precipitation and sunshine, three requests at once, those Open-Meteo refuses for too many at once asked again after a
+pause. The head of the day shows its normal high and low, the mean of the 15 days around it in each year, 450 days, and
+its temperature card the differences. The month tab opens on the month against that month in 1991–2020: its days gone
+by against the same calendar days, the means of their normal temperatures and the sums of their precipitation, wet days
+and sunshine, then the normals of the whole month while some of its days are still to come; each day of its charts and
+table has its normal high and low. The normals are of ERA5 at the point, brought to its altitude as its days are; the
+days of the forecast come from ECMWF IFS, another model.
+
 Then its month, with the averages of the highs, lows and
 means, the extremes, total precipitation, wet days, mean wind, strongest gust and a table of every day; its year,
 with the same statistics month by month; and the hourly temperature and how it feels, precipitation and wind, with

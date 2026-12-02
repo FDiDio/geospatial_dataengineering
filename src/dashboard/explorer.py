@@ -5,6 +5,7 @@ place on demand.
 The map shows the days ingested in the warehouse DUCKDB_PATH, by default output/warehouse.duckdb.
 The weather of a place, searched by name or coordinates or clicked on the map, on any day since 1940,
 comes from the ERA5 archive of Open-Meteo, the altitude of its H3 cell from the Copernicus elevation model.
+Its day and month compare with their 1991-2020 normals (normals.py).
 """
 
 import calendar
@@ -21,7 +22,7 @@ import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from dashboard import archive, forecast, icons, maps, phone, places, queries, terrain
+from dashboard import archive, forecast, icons, maps, normals, phone, places, queries, terrain
 from dashboard.queries import DEFAULT_WAREHOUSE, LAYERS, REGIONS, colorize, scale_colors
 
 WORLD = "World"
@@ -104,11 +105,17 @@ def load_weather(
             continue
         try:
             weathers[source.name] = loader(latitude, longitude, period, tuple(archive.HOURLY))
-        except (OSError, ValueError) as error:
+        except archive.REQUEST_ERRORS as error:
             errors.append(f"{'historical data' if source == archive.ERA5 else 'recent data and forecast'}: {error}")
     if not weathers:
         return None, errors
     return archive.combine(weathers.get(archive.ERA5.name), weathers.get(archive.IFS.name), now), errors
+
+
+@st.cache_data(max_entries=100, show_spinner=f"Loading the {normals.PERIOD} normals of the place…")
+def load_normal_month(latitude: float, longitude: float, month: int, fields: tuple) -> pd.DataFrame:
+    """The days of a month in the years of the normal period at a place: they never change, kept as long as possible."""
+    return normals.month_days(latitude, longitude, month)
 
 
 @st.cache_data(show_spinner=False)
@@ -220,13 +227,93 @@ def show_statistics(statistics: pd.Series) -> None:
         tile("Average humidity", measure(statistics["humidity_mean_pct"], "%"), help=HUMIDITY_HELP)
 
 
+def show_against_normal(actual: pd.Series, normal: pd.Series) -> None:
+    """
+    The statistics of some days against their normal (normals.normal_of_days), as tiles: the differences of their
+    averages and totals, and the share of the normal precipitation.
+    """
+    with st.container(horizontal=True):
+        for label, statistic in [
+            ("Average high", "temperature_max_mean_c"),
+            ("Average low", "temperature_min_mean_c"),
+            ("Average", "temperature_mean_c"),
+        ]:
+            tile(
+                f"{label} vs normal",
+                f"{forecast.signed(actual[statistic] - normal[statistic])} °C",
+                delta=f"{actual[statistic]:.1f} °C, normal {normal[statistic]:.1f} °C",
+                delta_color="off",
+                delta_arrow="off",
+            )
+        total, usual = actual["precipitation_mm"], normal["precipitation_mm"]
+        tile(
+            "Precipitation of normal",
+            "–" if usual == 0 else f"{100 * total / usual:.0f} %",
+            delta=f"{total:.1f} of {usual:.1f} mm",
+            delta_color="off",
+            delta_arrow="off",
+        )
+        tile(
+            "Wet days vs normal",
+            f"{forecast.signed(actual['wet_days'] - normal['wet_days'])} days",
+            delta=f"{actual['wet_days']:.0f}, normal {normal['wet_days']:.1f}",
+            delta_color="off",
+            delta_arrow="off",
+            help=f"Days with at least {archive.WET_DAY_MM:g} mm of precipitation",
+        )
+        tile(
+            "Sunshine vs normal",
+            f"{forecast.signed(actual['sunshine_h'] - normal['sunshine_h'])} h",
+            delta=f"{actual['sunshine_h']:.1f} of {normal['sunshine_h']:.1f} h",
+            delta_color="off",
+            delta_arrow="off",
+        )
+
+
+def show_month_against_normal(day: date, month: pd.Series, gone_by: pd.Series, normal_days: pd.DataFrame) -> None:
+    """
+    The month of a day against that month in the normal period: its days gone by against the same calendar days, and
+    the whole month of the normal period while some of its days are still to come.
+    """
+    days_in_month = calendar.monthrange(day.year, day.month)[1]
+    calendar_normals = normals.calendar_normals(normal_days)
+    count = len(gone_by)
+    st.markdown(
+        f"**{day:%B %Y} against {day:%B} {normals.PERIOD}**"
+        + (
+            ""
+            if count == days_in_month
+            else f": its {count} day{'s' if count > 1 else ''} gone by, against the same days"
+        )
+    )
+    show_against_normal(month, normals.normal_of_days(calendar_normals, gone_by))
+    if count < days_in_month:
+        whole = normals.normal_of_days(
+            calendar_normals, [date(day.year, day.month, number) for number in range(1, days_in_month + 1)]
+        )
+        st.caption(
+            f"The whole of {day:%B} in {normals.PERIOD}: an average high of {whole['temperature_max_mean_c']:.1f} °C "
+            f"and low of {whole['temperature_min_mean_c']:.1f} °C, {whole['precipitation_mm']:.1f} mm of precipitation "
+            f"on {whole['wet_days']:.1f} wet days, {whole['sunshine_h']:.1f} h of sunshine."
+        )
+
+
 def show_period_charts(
-    data: pd.DataFrame, x: str, domain: list, selected: object, low: str, high: str, tooltip: list, titles: list[str]
+    data: pd.DataFrame,
+    x: str,
+    domain: list,
+    selected: object,
+    low: str,
+    high: str,
+    tooltip: list,
+    titles: list[str],
+    normal: pd.DataFrame | None = None,
 ) -> None:
     """
     Charts of a period, one column per day or month whether it has data or not, the selected one marked
     by a dashed rule: a bar from the low to the high temperature, under the icon of the weather of each day
-    when the data has one, the precipitation, the mean wind and the sunshine.
+    when the data has one, the precipitation, the mean wind and the sunshine. The normal high and low of each column,
+    if given (normal_high, normal_low), are gray dashes.
     """
     axis = alt.X(
         f"{x}:O",
@@ -254,7 +341,20 @@ def show_period_charts(
             .encode(x=axis, y=f"{high}:Q", url="icon:N", tooltip=tooltip)
         )
         temperature = temperature + images
+    if normal is not None:
+        dashes = alt.Chart(normal).mark_tick(color=MUTED[theme], thickness=2)
+        for column, title in [("normal_high", "Normal high"), ("normal_low", "Normal low")]:
+            temperature = temperature + dashes.encode(
+                x=axis,
+                y=alt.Y(f"{column}:Q", title="°C"),
+                tooltip=[
+                    alt.Tooltip(f"{x}:O", title=" "),
+                    alt.Tooltip(f"{column}:Q", format=".1f", title=f"{title} {normals.PERIOD} °C"),
+                ],
+            )
     st.altair_chart(styled(temperature + marker, 240, titles[0]), width="stretch")
+    if normal is not None:
+        st.caption(f"Gray dashes: the {normals.PERIOD} normal high and low of each day.")
     precipitation = (
         alt.Chart(data)
         .mark_bar(color=SERIES_COLOR[theme], cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
@@ -311,6 +411,7 @@ def by_source(data: pd.DataFrame, legend: bool) -> dict:
 
 
 TEMPERATURE_COLUMN = st.column_config.NumberColumn(format="%.1f °C")
+DIFFERENCE_COLUMN = st.column_config.NumberColumn(format="%+.1f °C")
 PRECIPITATION_COLUMN = st.column_config.NumberColumn(format="%.1f mm")
 WIND_COLUMN = st.column_config.NumberColumn(format="%.0f km/h")
 SUNSHINE_COLUMN = st.column_config.NumberColumn(format="%.1f h")
@@ -540,6 +641,16 @@ if place is not None and cell is not None:
         altitude = cell_altitude(cell)
     except (OSError, ValueError, KeyError):
         altitude = None
+    # The 1991-2020 normals of the month of the day, for the day and its month: not without the weather of the place,
+    # as Open-Meteo would fail them too
+    normal_days: pd.DataFrame | None = None
+    normal_error = None
+    if weather is not None:
+        try:
+            normal_days = load_normal_month(place.latitude, place.longitude, day.month, tuple(archive.HOURLY))
+        except archive.REQUEST_ERRORS as error:
+            normal_error = str(error)
+    day_normal = None if normal_days is None else normals.day_normal(normal_days, day)
 
     # Keyed: the button of the map's popup scrolls here
     with st.container(border=True, key="place"):
@@ -571,6 +682,8 @@ if place is not None and cell is not None:
                 f"This day is not complete yet: the data reach {published['time'].max():%H:%M} here, so its "
                 "high, low and precipitation would be wrong. Its hours so far are below and in the Day tab."
             )
+        if normal_error:
+            st.caption(f"The {normals.PERIOD} normals are unavailable, try again in a moment. {normal_error}")
 
         # The day of the page as a weather app shows it: now when it is today, its parts and hours, the next days, a
         # day clicked there becoming the day of the page, and its details
@@ -584,6 +697,7 @@ if place is not None and cell is not None:
             phone.is_phone(),
             month=month,
             altitude=altitude,
+            normal=day_normal,
         )
         if at_a_glance is not None:
             forecast.show(at_a_glance, key="forecast", on_day=take_day)
@@ -621,7 +735,26 @@ if place is not None and cell is not None:
                 if month is None:
                     st.caption(f"The statistics of {day:%B %Y} wait for its first day gone by.")
                 else:
+                    if normal_days is not None:
+                        show_month_against_normal(day, month, month_past["date"].dt.date, normal_days)
                     show_statistics(month)
+                # The normal of each day of the month: the mean of the days around it in each year of the period
+                day_normals = (
+                    None
+                    if normal_days is None
+                    else pd.DataFrame(
+                        [
+                            {"day": number, **normals.day_normal(normal_days, date(day.year, day.month, number))}
+                            for number in range(1, days_in_month + 1)
+                        ]
+                    ).rename(
+                        columns={
+                            "temperature_max_c": "normal_high",
+                            "temperature_min_c": "normal_low",
+                            "temperature_mean_c": "normal_mean",
+                        }
+                    )[["day", "normal_high", "normal_low", "normal_mean"]]
+                )
                 skies = [archive.sky(code) for code in month_days["weather_code"]]
                 month_days = month_days.assign(
                     day=month_days["date"].dt.day,
@@ -655,7 +788,12 @@ if place is not None and cell is not None:
                     ],
                     ["Daily weather and temperature, low to high", "Daily precipitation", "Daily mean wind",
                      "Daily sunshine"],
+                    day_normals,
                 )  # fmt: skip
+                if day_normals is not None:
+                    month_days = month_days.merge(day_normals, on="day", how="left")
+                    month_days["versus_normal"] = month_days["temperature_mean_c"] - month_days["normal_mean"]
+                normal_columns = [] if day_normals is None else ["normal_high", "normal_low", "versus_normal"]
                 st.dataframe(
                     month_days[
                         [
@@ -664,6 +802,7 @@ if place is not None and cell is not None:
                             "temperature_max_c",
                             "temperature_mean_c",
                             "temperature_min_c",
+                            *normal_columns,
                             "feels_like_max_c",
                             "feels_like_min_c",
                             "precipitation_mm",
@@ -682,6 +821,9 @@ if place is not None and cell is not None:
                             "temperature_max_c": "High",
                             "temperature_mean_c": "Average",
                             "temperature_min_c": "Low",
+                            "normal_high": "Normal high",
+                            "normal_low": "Normal low",
+                            "versus_normal": "Average vs normal",
                             "feels_like_max_c": "Feels like high",
                             "feels_like_min_c": "Feels like low",
                             "precipitation_mm": "Precipitation",
@@ -700,6 +842,9 @@ if place is not None and cell is not None:
                         "High": TEMPERATURE_COLUMN,
                         "Average": TEMPERATURE_COLUMN,
                         "Low": TEMPERATURE_COLUMN,
+                        "Normal high": TEMPERATURE_COLUMN,
+                        "Normal low": TEMPERATURE_COLUMN,
+                        "Average vs normal": DIFFERENCE_COLUMN,
                         "Feels like high": TEMPERATURE_COLUMN,
                         "Feels like low": TEMPERATURE_COLUMN,
                         "Precipitation": PRECIPITATION_COLUMN,

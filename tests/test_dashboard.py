@@ -1,3 +1,4 @@
+import calendar
 import dataclasses
 import io
 import json
@@ -17,7 +18,7 @@ import streamlit as st
 from conftest import fake_archive_fetch
 from streamlit.testing.v1 import AppTest
 
-from dashboard import archive, comfort, forecast, icons, keep_awake, maps, places, queries, terrain
+from dashboard import archive, comfort, forecast, icons, keep_awake, maps, normals, places, queries, terrain
 from dashboard.queries import (
     BLUES,
     COLD_ARM,
@@ -269,7 +270,10 @@ def test_another_day_at_a_glance(recorded_fetch):
     weather = archive.fetch_with_forecast(47.37, 8.54, date(2026, 10, 1), date(2026, 11, 7), now=now)
     month = pd.Series({"temperature_max_mean_c": 50.0, "temperature_min_mean_c": 41.5, "temperature_mean_c": np.nan})
     altitude = terrain.Altitude(412.0, 390.0, 870.0, 49)
-    data = forecast.data(weather, weather, date(2026, 10, 26), now, "#2a78d6", True, month=month, altitude=altitude)
+    normal = pd.Series({"temperature_max_c": 50.0, "temperature_min_c": 40.5, "temperature_mean_c": 45.0})
+    data = forecast.data(
+        weather, weather, date(2026, 10, 26), now, "#2a78d6", True, month=month, altitude=altitude, normal=normal
+    )
 
     # Its high and low, 25 and 15 °C + 26, the warmest feeling 2 °C warmer
     assert data["hero"] == {
@@ -280,7 +284,7 @@ def test_another_day_at_a_glance(recorded_fetch):
         "temperature": "51.0°",
         "low": "/ 41.0°",
         "feels": "Feels like 41.0° to 53.0° · warmer for the humidity",
-        "lines": [],
+        "lines": ["Normal 1991–2020: 50.0° / 40.5°"],
     }
     # Its own hours, from midnight
     hours = data["hours"]
@@ -300,8 +304,12 @@ def test_another_day_at_a_glance(recorded_fetch):
     cards = {card["label"]: card for card in data["details"]}
     assert list(cards) == ["Temperature", "Feels like", "Precipitation", "Wind", "Sunshine", "Humidity", "Altitude"]
     assert cards["Temperature"]["value"] == "51.0° / 41.0°"
-    # Against the average high and low of the month, without its missing average
-    assert cards["Temperature"]["lines"] == ["Average 46.0°", "vs month: high +1.0°, low -0.5°"]
+    # Against its normal, and the average high and low of the month, without its missing average
+    assert cards["Temperature"]["lines"] == [
+        "Average 46.0°",
+        "vs 1991–2020: high +1.0°, low +0.5°, average +1.0°",
+        "vs month: high +1.0°, low -0.5°",
+    ]
     assert (cards["Feels like"]["value"], cards["Feels like"]["lines"]) == (
         "53.0° / 41.0°",
         ["Warmer for the humidity"],
@@ -666,6 +674,11 @@ def run_app(monkeypatch, tmp_path, fetch=fake_archive_fetch):
     monkeypatch.setattr(places, "search", lambda query, language: [places.Place("Zürich, Schweiz", 47.37, 8.54)])
     monkeypatch.setattr(places, "reverse", lambda latitude, longitude, language: "Zürich, Schweiz")
     monkeypatch.setattr(archive, "fetch", fetch)
+    monkeypatch.setattr(
+        normals,
+        "days_between",
+        lambda latitude, longitude, start, end: fetch(latitude, longitude, start, end).daily[["date", *normals.DAILY]],
+    )
     monkeypatch.setattr(terrain, "cell_altitude", lambda cell: terrain.Altitude(412.0, 390.0, 870.0, 49))
     st.cache_data.clear()
     app = AppTest.from_file(APP)
@@ -730,7 +743,8 @@ def test_dashboard_shows_a_place_without_a_warehouse(monkeypatch, tmp_path):
         "temperature": "40.0°",
         "low": "/ 30.0°",
         "feels": "Feels like 30.0° to 42.0° · warmer for the humidity",
-        "lines": [],
+        # The same every year in the fake archive: the 15 days around the 15th average a high of 40 °C
+        "lines": ["Normal 1991–2020: 40.0° / 30.0°"],
     }
     # Its own hours, not the next ones of today
     assert glance["hours_title"] == "Friday 15 July, hour by hour" and len(glance["hours"]) == 24
@@ -738,7 +752,11 @@ def test_dashboard_shows_a_place_without_a_warehouse(monkeypatch, tmp_path):
     # Against the averages of July: 41, 31 and 36 °C
     assert (day["Temperature"]["value"], day["Temperature"]["lines"]) == (
         "40.0° / 30.0°",
-        ["Average 35.0°", "vs month: high -1.0°, low -1.0°, average -1.0°"],
+        [
+            "Average 35.0°",
+            "vs 1991–2020: high +0.0°, low +0.0°, average +0.0°",
+            "vs month: high -1.0°, low -1.0°, average -1.0°",
+        ],
     )
     assert day["Precipitation"]["value"] == "0.0 mm"
     assert (day["Altitude"]["value"], day["Altitude"]["lines"]) == ("412 m", ["390–870 m in the hexagon"])
@@ -827,6 +845,32 @@ def test_a_request_over_the_limit_says_why_at_once(monkeypatch):
     with pytest.raises(archive.RequestLimit, match=r"Hourly API request limit exceeded. Please try again"):
         archive.get_json("https://example.org")
     assert not answers  # asked once
+
+
+def test_too_many_requests_at_once_are_asked_again(monkeypatch):
+    reason = b'{"error": true, "reason": "Too many concurrent requests"}'
+    answers = [urllib.error.HTTPError("url", 429, "Too Many Requests", {}, io.BytesIO(reason)), io.BytesIO(b"{}")]
+
+    def urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(archive.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(archive.time, "sleep", lambda seconds: None)
+    assert archive.get_json("https://example.org") == {}
+
+
+def test_a_refused_request_leaves_the_page_up(monkeypatch, tmp_path):
+    def refused(latitude, longitude, start, end, source=archive.ERA5):
+        raise archive.RequestLimit("Open-Meteo refused the request: Daily API request limit exceeded.")
+
+    app = run_app(monkeypatch, tmp_path, refused)
+    app.sidebar.text_input[0].set_value("Zurich").run(timeout=60)
+
+    assert not app.exception
+    assert "Daily API request limit exceeded" in app.warning[0].value
 
 
 def test_the_past_shows_when_the_forecast_fails(monkeypatch, tmp_path):
@@ -947,6 +991,15 @@ def test_a_day_published_up_to_the_evening_has_no_daily_values(monkeypatch, tmp_
     hours, days, months = (frame.value for frame in app.dataframe)
     assert (len(days), len(months), len(hours)) == (30, 12, 20)
     assert any("up to 19:00" in caption.value for caption in app.caption)
+    # December so far against the same days of 1991-2020, and the whole of it
+    month_tab = app.tabs[1]
+    assert "**December 2022 against December 1991–2020**: its 30 days gone by, against the same days" in [
+        markdown.value for markdown in month_tab.markdown
+    ]
+    assert (
+        "The whole of December in 1991–2020: an average high of 41.0 °C and low of 31.0 °C, 30.0 mm of precipitation "
+        "on 15.0 wet days, 217.0 h of sunshine." in [caption.value for caption in month_tab.caption]
+    )
 
 
 class FakeCloud:
@@ -993,3 +1046,97 @@ def test_a_visit_fails_when_the_app_does_not_show():
 
 def test_a_visit_looks_for_the_title_of_the_app():
     assert f'st.title("{keep_awake.HEADING}")' in Path(APP).with_name("explorer.py").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def recorded_normals(monkeypatch):
+    """normals.days_between replaced by the days of the fake archive, recording the days of each request."""
+    calls = []
+
+    def days_between(latitude, longitude, start, end):
+        calls.append((start, end))
+        return fake_archive_fetch(latitude, longitude, start, end).daily[["date", *normals.DAILY]]
+
+    monkeypatch.setattr(normals, "days_between", days_between)
+    return calls
+
+
+def test_the_days_of_the_normals_are_those_of_the_archive(archive_server):
+    # Milano in summer: 1 Jul complete, 2 Jul with only 5 hours, left out
+    temperatures = [20.0] * 22 + [float(n) for n in range(24)] + [21.0] * 5 + [None] * 21
+    archive_server["answer"] = archive_answer("2022-06-30T02:00", 2, temperatures, "Europe/Rome")
+    days = normals.days_between(45.46, 9.19, date(2022, 7, 1), date(2022, 7, 2))
+
+    assert "hourly=temperature_2m%2Cprecipitation%2Csunshine_duration&" in archive_server["url"]
+    weather = archive.fetch(45.46, 9.19, date(2022, 7, 1), date(2022, 7, 2))
+    pd.testing.assert_frame_equal(days, weather.daily[["date", *normals.DAILY]])
+
+
+def test_the_normals_of_a_month_come_from_each_year_of_the_period(recorded_normals):
+    days = normals.month_days(45.46, 9.19, 1)
+
+    # January of each year from 1991 to 2020, a week more on either side, from ERA5
+    assert sorted(recorded_normals) == [(date(year - 1, 12, 25), date(year, 2, 7)) for year in range(1991, 2021)]
+    assert len(days) == 30 * 45 and list(days.columns) == ["date", *normals.DAILY]
+    # The fake archive: a high of 25 °C + the day of the month, 2 mm on even days, 6 h of sun + the day modulo 3
+    calendar_days = normals.calendar_normals(days)
+    assert calendar_days.loc[(1, 15)].to_dict() == {
+        "temperature_max_c": 40.0,
+        "temperature_mean_c": 35.0,
+        "temperature_min_c": 30.0,
+        "precipitation_mm": 0.0,
+        "sunshine_h": 6.0,
+        "wet": 0.0,
+    }
+    assert calendar_days.loc[(1, 16), "wet"] == 1.0
+    # A day: the 15 days around it in each year, those of 26 to 31 December for 2 January
+    assert normals.day_normal(days, date(2026, 1, 15))["temperature_max_c"] == pytest.approx(40.0)
+    assert normals.day_normal(days, date(2026, 1, 2))["temperature_max_c"] == pytest.approx(
+        (sum(25 + n for n in range(26, 32)) + sum(25 + n for n in range(1, 10))) / 15
+    )
+    # Some days: the mean of their normal temperatures, the sum of the rest
+    first_ten = normals.normal_of_days(calendar_days, [date(2026, 1, n) for n in range(1, 11)])
+    assert first_ten.to_dict() == {
+        "temperature_max_mean_c": 30.5,
+        "temperature_min_mean_c": 20.5,
+        "temperature_mean_c": 25.5,
+        "precipitation_mm": 10.0,
+        "wet_days": 5.0,
+        "sunshine_h": 70.0,
+    }
+
+
+def test_the_normal_of_29_february_has_its_window_in_every_year(recorded_normals):
+    days = normals.month_days(45.46, 9.19, 2)
+    # 15 days in each year, centred on 29 February in the 8 leap years, on the 28th in the 22 common ones
+    windows = pd.concat(
+        days[(days["date"] - pd.Timestamp(year, 2, 29 if calendar.isleap(year) else 28)).abs() <= pd.Timedelta(days=7)]
+        for year in normals.YEARS
+    )
+    assert len(windows) == 30 * 15
+    assert normals.day_normal(days, date(2024, 2, 29))["temperature_max_c"] == pytest.approx(
+        windows["temperature_max_c"].mean()
+    )
+
+
+def test_the_month_compares_with_that_month_in_the_normal_period(monkeypatch, tmp_path):
+    app = run_app(monkeypatch, tmp_path)
+    app.sidebar.text_input[0].set_value("Zurich")
+    app.sidebar.date_input[0].set_value(date(2022, 7, 15)).run(timeout=60)
+
+    assert not app.exception
+    # The fake archive is the same every year: July is as normal
+    month_tab = app.tabs[1]
+    assert "**July 2022 against July 1991–2020**" in [markdown.value for markdown in month_tab.markdown]
+    tiles = {metric.label: (metric.value, metric.delta) for metric in month_tab.metric}
+    assert tiles["Average high vs normal"] == ("+0.0 °C", "41.0 °C, normal 41.0 °C")
+    assert tiles["Precipitation of normal"] == ("100 %", "30.0 of 30.0 mm")
+    assert tiles["Wet days vs normal"] == ("+0.0 days", "15, normal 15.0")
+    assert tiles["Sunshine vs normal"] == ("+0.0 h", "217.0 of 217.0 h")
+    # Each day against the normal of the 15 days around it
+    days = app.dataframe[1].value
+    assert days.set_index("Day").iloc[14][["Normal high", "Normal low", "Average vs normal"]].tolist() == [
+        40.0,
+        30.0,
+        0.0,
+    ]

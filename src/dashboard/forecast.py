@@ -2,8 +2,9 @@
 The weather of a place at a glance, as a weather app shows it, a Streamlit component (forecast.js): the day of the page
 first, now when it is today, with its sky, its temperatures and how warm or cold they feel (comfort.py), and its night,
 morning, afternoon and evening; then its hours, the next HOURS from now when it is today; the next DAYS days, today
-first, a day clicked becoming the day of the page; and the details of the day in cards: its temperatures against the
-averages of its month, how they feel, its precipitation, wind, sunshine and humidity, and the altitude of the place.
+first, a day clicked becoming the day of the page; and the details of the day in cards: its temperatures against their
+1991-2020 normal (normals.py) and the averages of its month, how they feel, its precipitation, wind, sunshine and
+humidity, and the altitude of the place.
 """
 
 from collections.abc import Mapping
@@ -15,7 +16,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from dashboard import archive, comfort, icons, terrain
+from dashboard import archive, comfort, icons, normals, terrain
 
 HOURS = 24
 # Ten days, today included: the skill of a forecast fades after them, and the row fits a computer's screen
@@ -113,6 +114,11 @@ FORECAST = st.components.v2.component(
 
 def degrees(value: float | None) -> str:
     return "–" if value is None or pd.isna(value) else f"{value:.1f}°"
+
+
+def signed(difference: float) -> str:
+    """A difference to a tenth, its sign shown, and never "-0.0" for a difference that rounds to nothing."""
+    return f"{round(difference, 1) + 0.0:+.1f}"
 
 
 def precipitation(mm: float) -> str:
@@ -218,10 +224,34 @@ def part_items(hours: pd.DataFrame) -> list[dict[str, Any]]:
     return items
 
 
-def hero(day: date, day_weather: pd.Series | None, now: pd.Series | None) -> dict[str, Any] | None:
+def versus(day_weather: pd.Series, reference: pd.Series | None, columns: tuple[str, str, str]) -> str:
+    """
+    The differences of the high, low and average of a day to those of a reference, in its columns, e.g. "high +1.2°,
+    low -0.4°"; "" without one.
+    """
+    if reference is None:
+        return ""
+    own = ("temperature_max_c", "temperature_min_c", "temperature_mean_c")
+    return ", ".join(
+        f"{name} {signed(day_weather[mine] - reference[theirs])}°"
+        for name, mine, theirs in zip(("high", "low", "average"), own, columns, strict=True)
+        if pd.notna(day_weather[mine]) and pd.notna(reference[theirs])
+    )
+
+
+def normal_line(normal: pd.Series | None) -> list[str]:
+    """The normal high and low of a calendar day, as a line of the head of the day, if known."""
+    if normal is None or pd.isna(normal["temperature_max_c"]):
+        return []
+    return [f"Normal {normals.PERIOD}: {degrees(normal['temperature_max_c'])} / {degrees(normal['temperature_min_c'])}"]
+
+
+def hero(
+    day: date, day_weather: pd.Series | None, now: pd.Series | None, normal: pd.Series | None = None
+) -> dict[str, Any] | None:
     """
     The head of the day: its weather now when it is today (now, its current hour), else its sky and temperatures,
-    with how they feel and why; None without either.
+    with how they feel and why, and the normal of the day (normals.day_normal); None without either.
     """
     if now is not None:
         by_day = now["is_day"] == 1
@@ -241,7 +271,7 @@ def hero(day: date, day_weather: pd.Series | None, now: pd.Series | None) -> dic
             "temperature": degrees(now["temperature_c"]),
             "low": "",
             "feels": "" if pd.isna(feels) else f"Feels like {degrees(feels)}" + (f" · {why}" if why else ""),
-            "lines": lines,
+            "lines": lines + normal_line(normal),
         }
     if day_weather is None:
         return None
@@ -258,7 +288,7 @@ def hero(day: date, day_weather: pd.Series | None, now: pd.Series | None) -> dic
         "feels": ""
         if pd.isna(low) or pd.isna(high)
         else f"Feels like {degrees(low)} to {degrees(high)}" + (f" · {why}" if why else ""),
-        "lines": [],
+        "lines": normal_line(normal),
     }
 
 
@@ -273,36 +303,32 @@ def details(
     hours: pd.DataFrame,
     month: pd.Series | None,
     altitude: terrain.Altitude | None,
+    normal: pd.Series | None = None,
 ) -> list[dict[str, Any]]:
     """
-    The cards of the details of a day: its temperatures, against the averages of the days of its month gone by, how
-    they feel, its precipitation and the hours it falls, its wind, sunshine and humidity; and the altitude of the place.
+    The cards of the details of a day: its temperatures, against their normal and the averages of the days of its month
+    gone by, how they feel, its precipitation and the hours it falls, its wind, sunshine and humidity; and the altitude
+    of the place.
     """
     cards = []
     if day_weather is not None:
         high, low = day_weather["temperature_max_c"], day_weather["temperature_min_c"]
-        mean = day_weather["temperature_mean_c"]
-        versus = (
-            []
-            if month is None
-            else [
-                f"{name} {value - month[statistic]:+.1f}°"
-                for name, value, statistic in [
-                    ("high", high, "temperature_max_mean_c"),
-                    ("low", low, "temperature_min_mean_c"),
-                    ("average", mean, "temperature_mean_c"),
-                ]
-                if pd.notna(value) and pd.notna(month[statistic])
-            ]
+        against_normal = versus(day_weather, normal, ("temperature_max_c", "temperature_min_c", "temperature_mean_c"))
+        against_month = versus(
+            day_weather, month, ("temperature_max_mean_c", "temperature_min_mean_c", "temperature_mean_c")
         )
         cards.append(
             card(
                 f"{icons.STATIC}thermometer.svg",
                 "Temperature",
                 f"{degrees(high)} / {degrees(low)}",
-                [f"Average {degrees(mean)}", f"vs month: {', '.join(versus)}" if versus else ""],
-                "The high and the low of the day, its average, and their differences to the averages of the days of "
-                "its month gone by",
+                [
+                    f"Average {degrees(day_weather['temperature_mean_c'])}",
+                    f"vs {normals.PERIOD}: {against_normal}" if against_normal else "",
+                    f"vs month: {against_month}" if against_month else "",
+                ],
+                f"The high and the low of the day, its average, and their differences to the {normals.PERIOD} normal "
+                "of its calendar day and to the averages of the days of its month gone by",
             )
         )
         feels_low, feels_high = day_weather.get("feels_like_min_c", np.nan), day_weather.get("feels_like_max_c", np.nan)
@@ -395,11 +421,12 @@ def data(
     phone: bool = False,
     month: pd.Series | None = None,
     altitude: terrain.Altitude | None = None,
+    normal: pd.Series | None = None,
 ) -> dict[str, Any] | None:
     """
     What the component shows of the weather of a place: of the day of the page, from the weather of its year, its head,
-    parts and details, and its hours, or the next HOURS from now when it is today; the next DAYS days, from upcoming,
-    today first. In the local time of the place; None without any weather.
+    parts and details, against its normal if known, and its hours, or the next HOURS from now when it is today; the
+    next DAYS days, from upcoming, today first. In the local time of the place; None without any weather.
     """
     known = upcoming or weather
     if known is None:
@@ -429,14 +456,14 @@ def data(
         "dark": dark,
         "accent": accent,
         "drop": f"{icons.STATIC}raindrop.svg",
-        "hero": hero(day, day_row, current),
+        "hero": hero(day, day_row, current, normal),
         "parts": part_items(hours),
         "hours_title": f"Next {len(row_hours)} hours" if current is not None else f"{day:%A %d %B}, hour by hour",
         "hours": row_hours,
         "days_title": f"Next {len(days)} days · {'tap' if phone else 'click'} a day for its weather" if days else "",
         "days": days,
         "details_title": f"{day:%A %d %B} in detail",
-        "details": details(day_row, hours, month, altitude),
+        "details": details(day_row, hours, month, altitude, normal),
     }
 
 

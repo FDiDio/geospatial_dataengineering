@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Any
@@ -56,8 +57,6 @@ HOURLY = {
     "weather_code": "weather_code",  # WMO, see WEATHER
     "is_day": "is_day",
 }
-# The fields of an hour that come from the model: is_day is astronomical, given for the hours not published yet
-MODELLED = [column for column in HOURLY.values() if column != "is_day"]
 COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
 
 # The WMO weather codes, which Open-Meteo derives from the clouds, precipitation and snow of a model:
@@ -218,6 +217,10 @@ class RequestLimit(RuntimeError):
     """
 
 
+# The errors of a request to Open-Meteo: the network, the server, its answer, its limits
+REQUEST_ERRORS = (OSError, ValueError, RequestLimit)
+
+
 def refusal(error: urllib.error.HTTPError) -> str:
     """The reason Open-Meteo gives for refusing a request."""
     try:
@@ -226,10 +229,11 @@ def refusal(error: urllib.error.HTTPError) -> str:
         return "too many requests, try again later."
 
 
-def get_json(url: str, attempts: int = 3) -> Any:
+def get_json(url: str, attempts: int = 4) -> Any:
     """
-    The JSON answer of a URL, asked again after a pause when the server fails (5xx) or the network does. A
-    refusal for the request limit comes at once, with its reason: asking again would not help.
+    The JSON answer of a URL, asked again after a pause when the server fails (5xx), the network does, or Open-Meteo
+    has too many requests at once. A refusal for the request limit comes at once, with its reason: asking again would
+    not help.
     """
     for attempt in range(attempts):
         try:
@@ -238,8 +242,10 @@ def get_json(url: str, attempts: int = 3) -> Any:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             if error.code == 429:
-                raise RequestLimit(f"Open-Meteo refused the request: {refusal(error)}") from None
-            if error.code < 500 or attempt == attempts - 1:
+                reason = refusal(error)
+                if "concurrent" not in reason.lower() or attempt == attempts - 1:
+                    raise RequestLimit(f"Open-Meteo refused the request: {reason}") from None
+            elif error.code < 500 or attempt == attempts - 1:
                 raise
         except urllib.error.URLError:
             if attempt == attempts - 1:
@@ -248,15 +254,21 @@ def get_json(url: str, attempts: int = 3) -> Any:
     raise AssertionError("unreachable")
 
 
-def fetch(latitude: float, longitude: float, start: date, end: date, source: Source = ERA5) -> Weather:
+def local_hours(
+    latitude: float,
+    longitude: float,
+    start: date,
+    end: date,
+    source: Source = ERA5,
+    fields: Mapping[str, str] = HOURLY,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """
-    Weather of the local days of a place from start to end (inclusive), from a source; the days it does not
-    have completely are left out.
+    The hours of some fields of a source in the local days of a place from start to end (inclusive), as columns named
+    by the fields, and the answer they came in.
 
     Open-Meteo finds the time zone of the place, but shifts all the hours of an answer by the UTC offset
-    of today: an hour off on the other side of daylight saving time. So the hours are shifted back to UTC,
-    converted to the time zone with its rules of every year, and the local days (23 to 25 hours long)
-    are aggregated here.
+    of today: an hour off on the other side of daylight saving time. So the hours are shifted back to UTC and
+    converted to the time zone with its rules of every year.
     """
     params = urllib.parse.urlencode(
         {
@@ -265,16 +277,26 @@ def fetch(latitude: float, longitude: float, start: date, end: date, source: Sou
             # A local day spans two UTC days
             "start_date": max(start - timedelta(days=1), FIRST_DAY).isoformat(),
             "end_date": (end + timedelta(days=1)).isoformat(),
-            "hourly": ",".join(HOURLY),
+            "hourly": ",".join(fields),
             "models": source.model,
             "timezone": "auto",
         }
     )
     answer = get_json(f"{source.url}?{params}")
-    hourly = pd.DataFrame(answer["hourly"]).rename(columns=HOURLY).dropna(subset=MODELLED, how="all")
+    # The fields of an hour that come from the model: is_day is astronomical, given for the hours not published yet
+    modelled = [column for column in fields.values() if column != "is_day"]
+    hourly = pd.DataFrame(answer["hourly"]).rename(columns=fields).dropna(subset=modelled, how="all")
     utc = pd.to_datetime(hourly["time"]) - pd.Timedelta(seconds=answer["utc_offset_seconds"])
     hourly["time"] = utc.dt.tz_localize("UTC").dt.tz_convert(answer["timezone"])
-    hourly = hourly[hourly["time"].dt.date.between(start, end)].reset_index(drop=True)
+    return hourly[hourly["time"].dt.date.between(start, end)].reset_index(drop=True), answer
+
+
+def fetch(latitude: float, longitude: float, start: date, end: date, source: Source = ERA5) -> Weather:
+    """
+    Weather of the local days of a place from start to end (inclusive), from a source: its hours (local_hours) and
+    its local days, 23 to 25 hours long, aggregated here; the days it does not have completely are left out.
+    """
+    hourly, answer = local_hours(latitude, longitude, start, end, source)
     hourly["feels_like_c"] = comfort.feels_like(hourly)
 
     # The dominant direction of a day is that of the sum of its hourly winds as vectors: the plain mean of
